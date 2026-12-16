@@ -9,6 +9,8 @@ battery are read directly from UPower by the plugin; this helper adds:
   - the iPhone via BlueFerry (BlueZ does not export its battery to UPower)
   - AirPods/Beats (left, right, case) via the BlueFerry plugin
     blueferry-plugin-airpods, read passively from their Bluetooth adverts
+  - the Apple Watch via the BlueFerry plugin blueferry-plugin-watch (its
+    Hands-Free battery indicator, 20 % steps)
 
 All sources are optional; missing tools are skipped silently.
 Output: {"devices": [{"key", "name", "icon", "percent", "charging", "source",
@@ -38,10 +40,17 @@ import time
 
 
 BLUEFERRY = ("io.weirdware.BlueFerry", "/io/weirdware/BlueFerry", "io.weirdware.BlueFerry.Messages1")
-# blueferry-plugin-airpods: its own bus name (D-Bus activated), see its README
-ACCESSORIES_PLUGIN = "io.weirdware.blueferry.airpods"
-ACCESSORIES = ("io.weirdware.BlueFerry.Plugin." + ACCESSORIES_PLUGIN,
-               "/io/weirdware/BlueFerry/Plugin", "io.github.joshii_h.BlueFerryAccessories1")
+# blueferry-plugin-airpods and blueferry-plugin-watch: each has its own bus
+# name (D-Bus activated) and the same interface, see their READMEs
+ACCESSORY_PLUGINS = ("io.weirdware.blueferry.airpods", "io.weirdware.blueferry.watch")
+ACCESSORY_PATH = "/io/weirdware/BlueFerry/Plugin"
+ACCESSORY_IFACE = "io.github.joshii_h.BlueFerryAccessories1"
+
+
+def accessory_bus_name(plugin_id):
+    return "io.weirdware.BlueFerry.Plugin." + plugin_id
+
+
 # AirPods only advertise while out of the case or with the lid open; older
 # readings are left out instead of showing a level that may be long gone
 ACCESSORY_MAX_AGE = 600
@@ -112,22 +121,33 @@ def blueferry_plugin_disabled(plugin_id):
 
 
 def blueferry_accessories(activate=False):
-    """AirPods and Beats from the BlueFerry plugin blueferry-plugin-airpods
-    (https://github.com/joshii-h/blueferry-plugin-airpods): one entry per pod
-    and one for the case (headphones like the AirPods Max: one entry). The
-    plugin only reports the user's own devices; levels come in 10 % steps.
+    """Accessories from the BlueFerry plugins blueferry-plugin-airpods
+    (https://github.com/joshii-h/blueferry-plugin-airpods) and
+    blueferry-plugin-watch. AirPods and Beats: one entry per pod and one for
+    the case (headphones like the AirPods Max: one entry), levels in 10 %
+    steps. Apple Watch: one entry, levels in 20 % steps (all its Hands-Free
+    profile reports). The plugins only report the user's own devices.
 
-    The plugin is D-Bus activated. It is only started when ``activate`` is
-    set (once per helper run) and never while it is disabled in BlueFerry;
-    otherwise it is asked only while it runs anyway."""
-    if blueferry_plugin_disabled(ACCESSORIES_PLUGIN):
+    The plugins are D-Bus activated. One is only started when ``activate``
+    is set (once per helper run) and never while it is disabled in
+    BlueFerry; otherwise it is asked only while it runs anyway."""
+    out = []
+    for plugin_id in ACCESSORY_PLUGINS:
+        out.extend(_accessories_of(plugin_id, activate))
+    return out
+
+
+def _accessories_of(plugin_id, activate):
+    if blueferry_plugin_disabled(plugin_id):
         return []
+    name = accessory_bus_name(plugin_id)
+    source = "blueferry-" + plugin_id.rsplit(".", 1)[-1]
     try:
         import dbus
         bus = dbus.SessionBus()
-        if not activate and not bus.name_has_owner(ACCESSORIES[0]):
+        if not activate and not bus.name_has_owner(name):
             return []
-        data = json.loads(str(dbus.Interface(bus.get_object(*ACCESSORIES[:2]), ACCESSORIES[2])
+        data = json.loads(str(dbus.Interface(bus.get_object(name, ACCESSORY_PATH), ACCESSORY_IFACE)
                               .GetBatteries(timeout=5)))
     except Exception:
         return []   # plugin not installed, disabled or not answering
@@ -142,7 +162,9 @@ def blueferry_accessories(activate=False):
             continue
         name = str(dev.get("name") or "AirPods")
         ident = str(dev.get("id") or name)
-        if dev.get("kind") == "headphones":
+        if dev.get("kind") == "watch":
+            parts = [("battery", name, "watch")]
+        elif dev.get("kind") == "headphones":
             parts = [("battery", name, "headphones")]
         else:
             parts = [("left", name + " (L)", "earbuds"), ("right", name + " (R)", "earbuds"),
@@ -159,11 +181,11 @@ def blueferry_accessories(activate=False):
                 "icon": icon,
                 "percent": level,
                 "charging": bool(b.get("charging")),
-                "source": "blueferry-airpods",
-                "key": f"blueferry-airpods:{ident}:{field}",
+                "source": source,
+                "key": f"{source}:{ident}:{field}",
                 # pods and case stay together in the list, in this order;
                 # a closed case is simply missing from the group
-                "group": f"blueferry-airpods:{ident}",
+                "group": f"{source}:{ident}",
                 "order": order,
             })
     return out
@@ -237,7 +259,7 @@ def collect(activate=False):
     # iPhone via BlueFerry
     out.extend(blueferry_phone())
 
-    # AirPods/Beats via the BlueFerry plugin blueferry-plugin-airpods
+    # AirPods/Beats and Apple Watch via the BlueFerry accessory plugins
     out.extend(blueferry_accessories(activate))
 
     # unique keys for sources without a serial (two identical headsets must
@@ -271,10 +293,12 @@ def accessory_events():
             except BlockingIOError:
                 pass   # a wake-up is pending already
 
-        bus.add_signal_receiver(wake, "Changed", ACCESSORIES[2], ACCESSORIES[0], ACCESSORIES[1])
-        bus.add_signal_receiver(wake, "NameOwnerChanged", "org.freedesktop.DBus",
-                                "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                arg0=ACCESSORIES[0])
+        for plugin_id in ACCESSORY_PLUGINS:
+            name = accessory_bus_name(plugin_id)
+            bus.add_signal_receiver(wake, "Changed", ACCESSORY_IFACE, name, ACCESSORY_PATH)
+            bus.add_signal_receiver(wake, "NameOwnerChanged", "org.freedesktop.DBus",
+                                    "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                    arg0=name)
         def run():
             # holds the private connection: it would be collected otherwise
             listener = bus

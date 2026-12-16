@@ -35,8 +35,9 @@ only; the laptop battery has its own DMS widget.
 | [HeadsetControl](https://github.com/Sapd/HeadsetControl) | USB wireless headsets (Logitech/Astro, SteelSeries, HyperX, Corsair, …) | `headsetcontrol` ≥ 4.2 for the Astro A50 Gen 5 |
 | [BlueFerry](https://github.com/erikwb/blueferry) | iPhone over Bluetooth (BlueZ does not hand its battery to UPower) | `blueferry` daemon running |
 | [blueferry-plugin-airpods](https://github.com/joshii-h/blueferry-plugin-airpods) | AirPods and Beats: left, right and case (AirPods Max: one level), from their Bluetooth adverts, also when they are paired with the iPhone only | the BlueFerry plugin installed and enabled |
+| blueferry-plugin-watch | Apple Watch paired with this computer over Bluetooth: one level in 20 % steps (its Hands-Free battery indicator) | the BlueFerry plugin installed and enabled, oFono |
 
-UPower devices update live. OpenRazer, HeadsetControl, BlueFerry and the AirPods plugin are read by the
+UPower devices update live. OpenRazer, HeadsetControl, BlueFerry and its AirPods and Watch plugins are read by the
 bundled helper `device-batteries.py`, which keeps running and re-reads at once
 when a device is plugged in or docked (udev, needs `pyudev`), otherwise at the
 configured interval. A plugin daemon runs the helper and the warnings exactly
