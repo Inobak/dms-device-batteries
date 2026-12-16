@@ -9,11 +9,14 @@ battery are read directly from UPower by the plugin; this helper adds:
   - Logitech mice and keyboards on a Unifying/Bolt receiver or over
     Bluetooth via Solaar's library (logitech_receiver), when the kernel does
     not hand their battery to UPower (e.g. on a Bolt receiver)
-  - the iPhone via BlueFerry (BlueZ does not export its battery to UPower)
+  - the iPhone via BlueFerry (BlueZ does not export its battery to UPower);
+    whether it charges from BlueFerry's USB charging state or from the
+    plugin blueferry-plugin-iphone-charging (cable or Wi-Fi)
   - AirPods/Beats (left, right, case) via the BlueFerry plugin
     blueferry-plugin-airpods, read passively from their Bluetooth adverts
   - the Apple Watch via the BlueFerry plugin blueferry-plugin-watch (its
-    Hands-Free battery indicator, 20 % steps)
+    Hands-Free battery indicator in 20 % steps, or the exact level and the
+    charging state when the plugin is linked to the iPhone)
 
 All sources are optional; missing tools are skipped silently.
 Output: {"devices": [{"key", "name", "icon", "percent", "charging", "source",
@@ -29,7 +32,7 @@ Unknown levels (-1) and sleeping Razer mice (0 % and not charging) are left out.
   device-batteries.py --watch 60    # keep running: one JSON line per change,
                                     # re-read at once on udev events (device
                                     # plugged in, mouse docked), when the
-                                    # AirPods plugin signals Changed, and
+                                    # a BlueFerry plugin signals Changed, and
                                     # every 60 s
 """
 import glob
@@ -48,6 +51,9 @@ BLUEFERRY = ("io.weirdware.BlueFerry", "/io/weirdware/BlueFerry", "io.weirdware.
 ACCESSORY_PLUGINS = ("io.weirdware.blueferry.airpods", "io.weirdware.blueferry.watch")
 ACCESSORY_PATH = "/io/weirdware/BlueFerry/Plugin"
 ACCESSORY_IFACE = "io.github.joshii_h.BlueFerryAccessories1"
+# blueferry-plugin-iphone-charging: whether the iPhone charges
+CHARGING_PLUGIN = "io.weirdware.blueferry.iphonecharging"
+CHARGING_IFACE = "io.github.joshii_h.BlueFerryCharging1"
 
 
 def accessory_bus_name(plugin_id):
@@ -55,7 +61,8 @@ def accessory_bus_name(plugin_id):
 
 
 # AirPods only advertise while out of the case or with the lid open; older
-# readings are left out instead of showing a level that may be long gone
+# readings are left out instead of showing a level that may be long gone.
+# The Watch plugin drops an outdated level itself.
 ACCESSORY_MAX_AGE = 600
 
 
@@ -103,12 +110,36 @@ def blueferry_phone():
         "name": name,
         "icon": "smartphone",
         "percent": level,
-        "charging": False,   # BlueFerry reports no charging state
+        "charging": phone_charging(bus, status),
         "source": "blueferry",
         "key": key,
         # BlueFerry sends its own low-battery warning; do not warn twice
         "warn": not status.get("phone_battery_warning", False),
     }]
+
+
+def phone_charging(bus, status):
+    """Whether the iPhone charges. Bluetooth carries no charging flag, so
+    this is known only from BlueFerry's opt-in USB charging state
+    (``phone_battery_charging``, iPhone on this computer's cable) or from the
+    plugin blueferry-plugin-iphone-charging
+    (https://github.com/joshii-h/blueferry-plugin-iphone-charging; cable or
+    Wi-Fi). The plugin is never started for this, only asked while it runs."""
+    if status.get("phone_battery_charging") is True:
+        return True
+    if blueferry_plugin_disabled(CHARGING_PLUGIN):
+        return False
+    name = accessory_bus_name(CHARGING_PLUGIN)
+    try:
+        if not bus.name_has_owner(name):
+            return False
+        import dbus
+        data = json.loads(str(dbus.Interface(bus.get_object(name, ACCESSORY_PATH), CHARGING_IFACE)
+                              .GetCharging(timeout=5)))
+    except Exception:
+        return False
+    # the flag is null once the plugin has no current answer from the iPhone
+    return isinstance(data, dict) and data.get("version") == 1 and data.get("charging") is True
 
 
 def blueferry_plugin_disabled(plugin_id):
@@ -129,7 +160,9 @@ def blueferry_accessories(activate=False):
     blueferry-plugin-watch. AirPods and Beats: one entry per pod and one for
     the case (headphones like the AirPods Max: one entry), levels in 10 %
     steps. Apple Watch: one entry, levels in 20 % steps (all its Hands-Free
-    profile reports). The plugins only report the user's own devices.
+    profile reports) or, when the plugin is linked to the iPhone, the exact
+    level and whether it charges. The plugins only report the user's own
+    devices.
 
     The plugins are D-Bus activated. One is only started when ``activate``
     is set (once per helper run) and never while it is disabled in
@@ -161,11 +194,14 @@ def _accessories_of(plugin_id, activate):
         if not isinstance(dev, dict):
             continue
         age = dev.get("age_seconds")
-        if not isinstance(age, int) or age > ACCESSORY_MAX_AGE:
+        watch = dev.get("kind") == "watch"
+        # the Watch plugin keeps an exact level for 15 minutes and then
+        # falls back to the Bluetooth step on its own: no age limit here
+        if not watch and (not isinstance(age, int) or age > ACCESSORY_MAX_AGE):
             continue
-        name = str(dev.get("name") or "AirPods")
+        name = str(dev.get("name") or ("Apple Watch" if watch else "AirPods"))
         ident = str(dev.get("id") or name)
-        if dev.get("kind") == "watch":
+        if watch:
             parts = [("battery", name, "watch")]
         elif dev.get("kind") == "headphones":
             parts = [("battery", name, "headphones")]
@@ -400,9 +436,9 @@ def collect(activate=False):
 
 
 def accessory_events():
-    """A pipe that becomes readable when the AirPods plugin signals Changed
-    or comes and goes on the bus; None without dbus-python and PyGObject.
-    Listening never starts the plugin."""
+    """A pipe that becomes readable when a BlueFerry plugin (AirPods, Watch,
+    iPhone charging) signals Changed or comes and goes on the bus; None
+    without dbus-python and PyGObject. Listening never starts a plugin."""
     try:
         import threading
         import dbus
@@ -418,9 +454,10 @@ def accessory_events():
             except BlockingIOError:
                 pass   # a wake-up is pending already
 
-        for plugin_id in ACCESSORY_PLUGINS:
+        plugins = [(plugin_id, ACCESSORY_IFACE) for plugin_id in ACCESSORY_PLUGINS]
+        for plugin_id, iface in plugins + [(CHARGING_PLUGIN, CHARGING_IFACE)]:
             name = accessory_bus_name(plugin_id)
-            bus.add_signal_receiver(wake, "Changed", ACCESSORY_IFACE, name, ACCESSORY_PATH)
+            bus.add_signal_receiver(wake, "Changed", iface, name, ACCESSORY_PATH)
             bus.add_signal_receiver(wake, "NameOwnerChanged", "org.freedesktop.DBus",
                                     "org.freedesktop.DBus", "/org/freedesktop/DBus",
                                     arg0=name)
@@ -438,7 +475,7 @@ def accessory_events():
 
 def watch(interval):
     """Print a JSON line whenever the result changes; wake early on udev
-    events and on the AirPods plugin's Changed signal."""
+    events and on a BlueFerry plugin's Changed signal."""
     try:
         import pyudev
         mon = pyudev.Monitor.from_netlink(pyudev.Context())
@@ -450,7 +487,7 @@ def watch(interval):
     events = accessory_events()
     last = None
     parent = os.getppid()
-    activate = True   # start the AirPods plugin once, then only follow it
+    activate = True   # start the accessory plugins once, then only follow them
     while True:
         # the shell went away (restart/crash): stop instead of lingering on
         if os.getppid() != parent:
